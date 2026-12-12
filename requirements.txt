@@ -1,0 +1,7 @@
+
+python-telegram-bot==22.8
+openai
+pypdf
+reportlab
+arabic-reshaper
+python-bidi
