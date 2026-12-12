@@ -1,11 +1,10 @@
 
-
 import os
-import re
 import asyncio
 import logging
 import tempfile
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import arabic_reshaper
 from bidi.algorithm import get_display
@@ -26,7 +25,6 @@ from reportlab.platypus import (
     PageBreak
 )
 from reportlab.lib import colors
-from xml.sax.saxutils import escape
 
 from telegram import Update
 from telegram.ext import (
@@ -37,9 +35,9 @@ from telegram.ext import (
     filters
 )
 
-# =========================
+# =================================
 # SETTINGS
-# =========================
+# =================================
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
@@ -51,48 +49,59 @@ MAX_PAGES = 200
 CHUNK_SIZE = 4500
 
 logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
 logger = logging.getLogger(__name__)
 
-client = OpenAI(api_key=OPENAI_API_KEY)
-
-# =========================
-# FONT
-# =========================
-
-FONT_PATH = os.getenv(
-    "FONT_PATH",
-    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf"
+client = OpenAI(
+    api_key=OPENAI_API_KEY,
+    timeout=120,
+    max_retries=3
 )
 
-if not os.path.exists(FONT_PATH):
-    raise FileNotFoundError(
-        f"Kurdish font not found: {FONT_PATH}"
-    )
+# =================================
+# KURDISH FONT
+# =================================
+
+FONT_CANDIDATES = [
+    os.getenv("FONT_PATH", ""),
+    "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+]
+
+FONT_PATH = next(
+    (p for p in FONT_CANDIDATES if p and os.path.exists(p)),
+    None
+)
+
+if not FONT_PATH:
+    raise FileNotFoundError("Kurdish font not found!")
 
 pdfmetrics.registerFont(
     TTFont("KurdishFont", FONT_PATH)
 )
 
-# =========================
-# TRANSLATION
-# =========================
+# =================================
+# TEXT SPLITTER
+# =================================
 
 def split_text(text, limit=CHUNK_SIZE):
+
     paragraphs = text.splitlines()
     chunks = []
     current = ""
 
     for paragraph in paragraphs:
+
         paragraph = paragraph.strip()
 
         if not paragraph:
             continue
 
         while len(paragraph) > limit:
+
             if current:
                 chunks.append(current)
                 current = ""
@@ -101,10 +110,14 @@ def split_text(text, limit=CHUNK_SIZE):
             paragraph = paragraph[limit:]
 
         if len(current) + len(paragraph) + 1 > limit:
+
             if current:
                 chunks.append(current)
+
             current = paragraph
+
         else:
+
             current += "\n" + paragraph if current else paragraph
 
     if current:
@@ -113,41 +126,63 @@ def split_text(text, limit=CHUNK_SIZE):
     return chunks
 
 
+# =================================
+# AI TRANSLATION
+# =================================
+
 def translate_chunk(text):
+
     response = client.responses.create(
         model=MODEL,
+
         instructions="""
-You are a professional English-to-Kurdish Sorani translator.
+You are an expert professional English to Kurdish Sorani translator.
 
-Translate the entire supplied text into natural,
-accurate Kurdish Sorani.
+Translate the complete text into natural and accurate Kurdish Sorani.
 
-Rules:
-- Use Kurdish Sorani script, not Kurmanji.
-- Preserve the original meaning.
-- Do not summarize or omit anything.
-- Preserve headings, numbers, examples and lists.
-- Keep technical terms accurate.
-- Translate English explanations into Kurdish.
-- Keep names, formulas and code unchanged when appropriate.
-- Return only the translated text.
+IMPORTANT RULES:
+
+1. Use Kurdish Sorani script.
+2. Never translate into Kurmanji.
+3. Never summarize the text.
+4. Never omit sentences or paragraphs.
+5. Preserve the original meaning.
+6. Preserve numbers, headings and lists.
+7. Translate technical explanations accurately.
+8. Keep formulas, URLs and code unchanged.
+9. Use clear, natural Kurdish Sorani.
+10. Return only the translated text.
+
 """,
+
         input=text
     )
 
-    return response.output_text.strip()
+    result = response.output_text
+
+    if not result or not result.strip():
+        raise ValueError("AI returned an empty translation.")
+
+    return result.strip()
 
 
-# =========================
-# PDF GENERATOR
-# =========================
+# =================================
+# KURDISH TEXT FORMAT
+# =================================
 
 def prepare_kurdish(text):
+
     reshaped = arabic_reshaper.reshape(text)
+
     return get_display(reshaped)
 
 
+# =================================
+# CREATE PDF
+# =================================
+
 def create_pdf(pages, output_path):
+
     doc = SimpleDocTemplate(
         str(output_path),
         pagesize=A4,
@@ -171,10 +206,10 @@ def create_pdf(pages, output_path):
     heading_style = ParagraphStyle(
         "Heading",
         parent=style,
-        fontSize=15,
-        leading=24,
+        fontSize=16,
+        leading=25,
         textColor=colors.darkblue,
-        spaceAfter=14
+        spaceAfter=15
     )
 
     story = []
@@ -186,13 +221,14 @@ def create_pdf(pages, output_path):
         )
     )
 
-    story.append(Spacer(1, 10))
+    story.append(Spacer(1, 15))
 
     for page_number, page_text in enumerate(pages):
 
         paragraphs = page_text.split("\n")
 
         for paragraph in paragraphs:
+
             paragraph = paragraph.strip()
 
             if not paragraph:
@@ -200,6 +236,7 @@ def create_pdf(pages, output_path):
                 continue
 
             safe_text = escape(paragraph)
+
             shaped_text = prepare_kurdish(safe_text)
 
             story.append(
@@ -212,93 +249,114 @@ def create_pdf(pages, output_path):
     doc.build(story)
 
 
-# =========================
-# PDF TRANSLATION
-# =========================
+# =================================
+# TRANSLATE PDF
+# =================================
 
-def translate_pdf(input_path, output_path, progress_callback=None):
+def translate_pdf(input_path, output_path):
 
     reader = PdfReader(str(input_path))
 
     if reader.is_encrypted:
         raise ValueError(
-            "ئەم PDF ـە پارێزراوە بە وشەی نهێنی."
+            "ئەم PDF ـە بە وشەی نهێنی پارێزراوە."
         )
 
-    if len(reader.pages) > MAX_PAGES:
+    total_pages = len(reader.pages)
+
+    if total_pages == 0:
+        raise ValueError("PDF ـەکە بەتاڵە.")
+
+    if total_pages > MAX_PAGES:
         raise ValueError(
             f"زۆرترین ژمارەی لاپەڕە {MAX_PAGES} ـە."
         )
 
     translated_pages = []
 
-    total_pages = len(reader.pages)
-
     for index, page in enumerate(reader.pages):
 
         original_text = page.extract_text() or ""
 
         if not original_text.strip():
+
             translated_pages.append(
-                "ئەم لاپەڕەیە دەقی خوێندراوەی تێدا نەدۆزرایەوە."
+                "لە ئەم لاپەڕەیەدا دەقی خوێندراوە نەدۆزرایەوە. "
+                "لەوانەیە لاپەڕەکە سکەنکراو بێت."
             )
+
             continue
 
         chunks = split_text(original_text)
+
         translated_chunks = []
 
         for chunk in chunks:
-            translated_chunks.append(
-                translate_chunk(chunk)
-            )
+
+            translated = translate_chunk(chunk)
+
+            translated_chunks.append(translated)
 
         translated_pages.append(
             "\n\n".join(translated_chunks)
         )
 
-        if progress_callback:
-            progress_callback(index + 1, total_pages)
+        logger.info(
+            "Translated page %s of %s",
+            index + 1,
+            total_pages
+        )
 
     create_pdf(translated_pages, output_path)
 
 
-# =========================
-# TELEGRAM COMMANDS
-# =========================
+# =================================
+# TELEGRAM START
+# =================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    message = """
-سڵاو! 👋
+    welcome = """
+سڵاو! ❤️
 
 بەخێربێیت بۆ Kurdish PDF Translator.
 
-📚 ئەم بۆتە PDF ـی ئینگلیزی دەگۆڕێت بۆ کوردی سۆرانی.
+📚 ئەم بۆتە PDF ـی ئینگلیزی وەردەگێڕێت بۆ کوردی سۆرانی.
 
-شێوازی بەکارهێنان:
+چۆن بەکاری بهێنیت؟
 
-1. فایلێکی PDF بنێرە.
-2. چاوەڕێی وەرگێڕان بکە.
-3. PDF ـی کوردی وەربگرە.
+1️⃣ PDF ـەکەت بنێرە.
+2️⃣ AI دەست بە وەرگێڕان دەکات.
+3️⃣ PDF ـی کوردی وەردەگریت.
 
-تێبینی:
-- تەنها PDF ـی دەقخوێندراو.
-- زۆرترین قەبارە: 19MB
-- زۆرترین لاپەڕە: 200
+تایبەتمەندی:
 
-ئێستا PDF ـەکەت بنێرە. ❤️
+✅ وەرگێڕانی بە AI
+✅ زمانی کوردی سۆرانی
+✅ دروستکردنی PDF
+✅ پشتگیری تا 200 لاپەڕە
+
+ئێستا فایلەکەت بنێرە.
 """
 
-    await update.message.reply_text(message)
+    await update.message.reply_text(welcome)
 
+
+# =================================
+# HELP
+# =================================
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
-        "بۆ وەرگێڕان، فایلێکی PDF بنێرە.\n"
+        "📚 بۆ وەرگێڕان، فایلێکی PDF بنێرە.\n"
         "بۆ دەستپێکردن /start بنووسە."
     )
 
+
+# =================================
+# HANDLE PDF
+# =================================
 
 async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
@@ -308,16 +366,23 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not document:
         return
 
-    if not document.file_name.lower().endswith(".pdf"):
+    filename = document.file_name or ""
+
+    if not filename.lower().endswith(".pdf"):
+
         await message.reply_text(
-            "تکایە تەنها فایلێکی PDF بنێرە."
+            "❌ تکایە فایلێکی PDF بنێرە."
         )
+
         return
 
-    if document.file_size > MAX_FILE_SIZE:
+    if document.file_size and document.file_size > MAX_FILE_SIZE:
+
         await message.reply_text(
-            "قەبارەی فایل زۆرە. زۆرترین قەبارە 19MB ـە."
+            "❌ قەبارەی فایلەکە زۆرە.\n"
+            "زۆرترین قەبارە 19MB ـە."
         )
+
         return
 
     status = await message.reply_text(
@@ -330,6 +395,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with tempfile.TemporaryDirectory() as temp_dir:
 
             input_path = Path(temp_dir) / "original.pdf"
+
             output_path = Path(temp_dir) / "kurdish.pdf"
 
             telegram_file = await context.bot.get_file(
@@ -341,7 +407,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
             await status.edit_text(
-                "🧠 AI دەقی PDF ـەکە دەخوێنێتەوە و وەریدەگێڕێت.\n"
+                "🧠 AI دەستی بە وەرگێڕان کردووە.\n"
                 "تکایە چاوەڕێ بکە..."
             )
 
@@ -351,39 +417,50 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 output_path
             )
 
+            if not output_path.exists():
+                raise ValueError("PDF output was not created.")
+
+            if output_path.stat().st_size == 0:
+                raise ValueError("PDF output is empty.")
+
             await status.edit_text(
-                "📄 وەرگێڕان تەواو بوو!\n"
-                "PDF ـی کوردی ئامادەیە."
+                "✅ وەرگێڕان تەواو بوو!\n"
+                "ئێستا PDF ـەکەت دەنێرم."
             )
 
             with open(output_path, "rb") as pdf_file:
+
                 await message.reply_document(
                     document=pdf_file,
                     filename="Kurdish_Sorani_Translation.pdf",
                     caption="❤️ PDF ـی وەرگێڕدراو بە کوردی سۆرانی"
                 )
 
-    except Exception as error:
+    except Exception:
 
-        logger.exception("PDF translation failed")
+        logger.exception("PDF translation error")
 
         await status.edit_text(
-            "❌ کێشەیەک ڕوویدا لە وەرگێڕانی فایلەکە.\n"
-            "تکایە PDF ـێکی تر تاقی بکەرەوە.\n\n"
-            f"هۆکار: {str(error)[:700]}"
+            "❌ کێشەیەک لە وەرگێڕاندا ڕوویدا.\n"
+            "تکایە فایلەکە دووبارە تاقی بکەرەوە.\n"
+            "ئەگەر کێشەکە بەردەوام بوو، پەیوەندی بە بەڕێوەبەری بوتەکە بکە."
         )
 
+
+# =================================
+# UNKNOWN MESSAGE
+# =================================
 
 async def unknown_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
-        "تکایە فایلێکی PDF بنێرە بۆ وەرگێڕان."
+        "تکایە فایلێکی PDF بنێرە بۆ وەرگێڕان. ❤️"
     )
 
 
-# =========================
+# =================================
 # MAIN
-# =========================
+# =================================
 
 def main():
 
@@ -415,7 +492,7 @@ def main():
         )
     )
 
-    logger.info("Kurdish PDF Translator started!")
+    logger.info("Kurdish PDF Translator is running!")
 
     app.run_polling()
 
