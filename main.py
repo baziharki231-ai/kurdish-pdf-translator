@@ -2,29 +2,11 @@
 import os
 import asyncio
 import logging
-import tempfile
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
-from xml.sax.saxutils import escape
 
-import arabic_reshaper
-from bidi.algorithm import get_display
-
-from openai import OpenAI
-from pypdf import PdfReader
-
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle
-from reportlab.lib.enums import TA_RIGHT
-from reportlab.lib.units import mm
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import (
-    SimpleDocTemplate,
-    Paragraph,
-    Spacer,
-    PageBreak
-)
-from reportlab.lib import colors
+import requests
 
 from telegram import Update
 from telegram.ext import (
@@ -35,438 +17,556 @@ from telegram.ext import (
     filters
 )
 
-# =================================
+# =====================================
 # SETTINGS
-# =================================
+# =====================================
 
-TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 
-MODEL = os.getenv("OPENAI_MODEL", "gpt-6.2-astra")
+SYMBOL = "XAUUSD"
 
-MAX_FILE_SIZE = 19 * 1024 * 1024
-MAX_PAGES = 200
-CHUNK_SIZE = 4500
+# 10 pips = $1.00
+PIP_SIZE = 0.10
+
+# Target = 100 pips = $10
+TARGET_PIPS = 100
+TARGET_DISTANCE = TARGET_PIPS * PIP_SIZE
+
+POLL_SECONDS = 2
+
+PRICE_URL = "https://biquote.io/api/XAUUSD"
+
+DB_PATH = os.getenv("DB_PATH", "/data/tracker.db")
+
+Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+    format="%(asctime)s %(levelname)s %(message)s"
 )
 
 logger = logging.getLogger(__name__)
 
-client = OpenAI(
-    api_key=OPENAI_API_KEY,
-    timeout=120,
-    max_retries=3
-)
-
-# =================================
-# KURDISH FONT
-# =================================
-
-FONT_CANDIDATES = [
-    os.getenv("FONT_PATH", ""),
-    "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-]
-
-FONT_PATH = next(
-    (p for p in FONT_CANDIDATES if p and os.path.exists(p)),
-    None
-)
-
-if not FONT_PATH:
-    raise FileNotFoundError("Kurdish font not found!")
-
-pdfmetrics.registerFont(
-    TTFont("KurdishFont", FONT_PATH)
-)
-
-# =================================
-# TEXT SPLITTER
-# =================================
-
-def split_text(text, limit=CHUNK_SIZE):
-
-    paragraphs = text.splitlines()
-    chunks = []
-    current = ""
-
-    for paragraph in paragraphs:
-
-        paragraph = paragraph.strip()
-
-        if not paragraph:
-            continue
-
-        while len(paragraph) > limit:
-
-            if current:
-                chunks.append(current)
-                current = ""
-
-            chunks.append(paragraph[:limit])
-            paragraph = paragraph[limit:]
-
-        if len(current) + len(paragraph) + 1 > limit:
-
-            if current:
-                chunks.append(current)
-
-            current = paragraph
-
-        else:
-
-            current += "\n" + paragraph if current else paragraph
-
-    if current:
-        chunks.append(current)
-
-    return chunks
+tasks = {}
 
 
-# =================================
-# AI TRANSLATION
-# =================================
+# =====================================
+# DATABASE
+# =====================================
 
-def translate_chunk(text):
+def db():
 
-    response = client.responses.create(
-        model=MODEL,
-
-        instructions="""
-You are an expert professional English to Kurdish Sorani translator.
-
-Translate the complete text into natural and accurate Kurdish Sorani.
-
-IMPORTANT RULES:
-
-1. Use Kurdish Sorani script.
-2. Never translate into Kurmanji.
-3. Never summarize the text.
-4. Never omit sentences or paragraphs.
-5. Preserve the original meaning.
-6. Preserve numbers, headings and lists.
-7. Translate technical explanations accurately.
-8. Keep formulas, URLs and code unchanged.
-9. Use clear, natural Kurdish Sorani.
-10. Return only the translated text.
-
-""",
-
-        input=text
-    )
-
-    result = response.output_text
-
-    if not result or not result.strip():
-        raise ValueError("AI returned an empty translation.")
-
-    return result.strip()
+    return sqlite3.connect(DB_PATH)
 
 
-# =================================
-# KURDISH TEXT FORMAT
-# =================================
+def init_db():
 
-def prepare_kurdish(text):
+    with db() as conn:
 
-    reshaped = arabic_reshaper.reshape(text)
-
-    return get_display(reshaped)
-
-
-# =================================
-# CREATE PDF
-# =================================
-
-def create_pdf(pages, output_path):
-
-    doc = SimpleDocTemplate(
-        str(output_path),
-        pagesize=A4,
-        rightMargin=20 * mm,
-        leftMargin=20 * mm,
-        topMargin=20 * mm,
-        bottomMargin=20 * mm,
-        title="Kurdish Sorani Translation"
-    )
-
-    style = ParagraphStyle(
-        "Kurdish",
-        fontName="KurdishFont",
-        fontSize=11,
-        leading=20,
-        alignment=TA_RIGHT,
-        textColor=colors.black,
-        spaceAfter=9
-    )
-
-    heading_style = ParagraphStyle(
-        "Heading",
-        parent=style,
-        fontSize=16,
-        leading=25,
-        textColor=colors.darkblue,
-        spaceAfter=15
-    )
-
-    story = []
-
-    story.append(
-        Paragraph(
-            prepare_kurdish("وەرگێڕانی کوردی سۆرانی"),
-            heading_style
-        )
-    )
-
-    story.append(Spacer(1, 15))
-
-    for page_number, page_text in enumerate(pages):
-
-        paragraphs = page_text.split("\n")
-
-        for paragraph in paragraphs:
-
-            paragraph = paragraph.strip()
-
-            if not paragraph:
-                story.append(Spacer(1, 5))
-                continue
-
-            safe_text = escape(paragraph)
-
-            shaped_text = prepare_kurdish(safe_text)
-
-            story.append(
-                Paragraph(shaped_text, style)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS trades (
+                chat_id INTEGER PRIMARY KEY,
+                side TEXT NOT NULL,
+                entry REAL NOT NULL,
+                target REAL NOT NULL,
+                lowest REAL NOT NULL,
+                highest REAL NOT NULL,
+                source TEXT,
+                started_at TEXT
             )
-
-        if page_number < len(pages) - 1:
-            story.append(PageBreak())
-
-    doc.build(story)
+        """)
 
 
-# =================================
-# TRANSLATE PDF
-# =================================
+def save_trade(chat_id, side, entry, target, lowest,
+               highest, source, started_at):
 
-def translate_pdf(input_path, output_path):
+    with db() as conn:
 
-    reader = PdfReader(str(input_path))
+        conn.execute("""
+            INSERT OR REPLACE INTO trades
+            (chat_id, side, entry, target, lowest,
+             highest, source, started_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            chat_id, side, entry, target, lowest,
+            highest, source, started_at
+        ))
 
-    if reader.is_encrypted:
-        raise ValueError(
-            "ئەم PDF ـە بە وشەی نهێنی پارێزراوە."
+
+def get_trade(chat_id):
+
+    with db() as conn:
+
+        row = conn.execute(
+            "SELECT * FROM trades WHERE chat_id=?",
+            (chat_id,)
+        ).fetchone()
+
+    return row
+
+
+def get_all_trades():
+
+    with db() as conn:
+
+        return conn.execute(
+            "SELECT * FROM trades"
+        ).fetchall()
+
+
+def delete_trade(chat_id):
+
+    with db() as conn:
+
+        conn.execute(
+            "DELETE FROM trades WHERE chat_id=?",
+            (chat_id,)
         )
 
-    total_pages = len(reader.pages)
 
-    if total_pages == 0:
-        raise ValueError("PDF ـەکە بەتاڵە.")
+# =====================================
+# LIVE PRICE
+# =====================================
 
-    if total_pages > MAX_PAGES:
-        raise ValueError(
-            f"زۆرترین ژمارەی لاپەڕە {MAX_PAGES} ـە."
-        )
+def get_live_price():
 
-    translated_pages = []
-
-    for index, page in enumerate(reader.pages):
-
-        original_text = page.extract_text() or ""
-
-        if not original_text.strip():
-
-            translated_pages.append(
-                "لە ئەم لاپەڕەیەدا دەقی خوێندراوە نەدۆزرایەوە. "
-                "لەوانەیە لاپەڕەکە سکەنکراو بێت."
-            )
-
-            continue
-
-        chunks = split_text(original_text)
-
-        translated_chunks = []
-
-        for chunk in chunks:
-
-            translated = translate_chunk(chunk)
-
-            translated_chunks.append(translated)
-
-        translated_pages.append(
-            "\n\n".join(translated_chunks)
-        )
-
-        logger.info(
-            "Translated page %s of %s",
-            index + 1,
-            total_pages
-        )
-
-    create_pdf(translated_pages, output_path)
-
-
-# =================================
-# TELEGRAM START
-# =================================
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    welcome = """
-سڵاو! ❤️
-
-بەخێربێیت بۆ Kurdish PDF Translator.
-
-📚 ئەم بۆتە PDF ـی ئینگلیزی وەردەگێڕێت بۆ کوردی سۆرانی.
-
-چۆن بەکاری بهێنیت؟
-
-1️⃣ PDF ـەکەت بنێرە.
-2️⃣ AI دەست بە وەرگێڕان دەکات.
-3️⃣ PDF ـی کوردی وەردەگریت.
-
-تایبەتمەندی:
-
-✅ وەرگێڕانی بە AI
-✅ زمانی کوردی سۆرانی
-✅ دروستکردنی PDF
-✅ پشتگیری تا 200 لاپەڕە
-
-ئێستا فایلەکەت بنێرە.
-"""
-
-    await update.message.reply_text(welcome)
-
-
-# =================================
-# HELP
-# =================================
-
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    await update.message.reply_text(
-        "📚 بۆ وەرگێڕان، فایلێکی PDF بنێرە.\n"
-        "بۆ دەستپێکردن /start بنووسە."
+    response = requests.get(
+        PRICE_URL,
+        params={"allowStale": "false"},
+        timeout=10
     )
 
+    response.raise_for_status()
 
-# =================================
-# HANDLE PDF
-# =================================
+    data = response.json()
 
-async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if data.get("marketState") != "open":
+        raise ValueError("MARKET_CLOSED")
 
-    message = update.message
-    document = message.document
+    if data.get("stale") is True:
+        raise ValueError("STALE_PRICE")
 
-    if not document:
-        return
+    bid = float(data["bid"])
+    ask = float(data["ask"])
 
-    filename = document.file_name or ""
+    if bid <= 0 or ask <= 0 or ask < bid:
+        raise ValueError("INVALID_PRICE")
 
-    if not filename.lower().endswith(".pdf"):
+    return {
+        "bid": bid,
+        "ask": ask,
+        "mid": (bid + ask) / 2,
+        "source": data.get("source", "Unknown"),
+        "timestamp": data.get("timestamp", "")
+    }
 
-        await message.reply_text(
-            "❌ تکایە فایلێکی PDF بنێرە."
+
+# =====================================
+# FORMAT
+# =====================================
+
+def fmt(price):
+
+    return f"{price:.2f}"
+
+
+def pip_count(distance):
+
+    return round(distance / PIP_SIZE)
+
+
+# =====================================
+# START BUY / SELL
+# =====================================
+
+async def start_trade(update, side):
+
+    chat_id = update.effective_chat.id
+
+    if get_trade(chat_id):
+
+        await update.message.reply_text(
+            "⚠️ تریدێکی چالاکت هەیە.\n"
+            "بۆ وەستاندنی بنووسە /cancel\n"
+            "بۆ زانینی دۆخ بنووسە /status"
         )
 
         return
 
-    if document.file_size and document.file_size > MAX_FILE_SIZE:
-
-        await message.reply_text(
-            "❌ قەبارەی فایلەکە زۆرە.\n"
-            "زۆرترین قەبارە 19MB ـە."
-        )
-
-        return
-
-    status = await message.reply_text(
-        "📥 فایلەکەت وەرگیرا.\n"
-        "تکایە چاوەڕێ بکە..."
+    status = await update.message.reply_text(
+        "📡 دەگەڕێم بەدوای نرخی ڕاستەوخۆی زێڕ..."
     )
 
     try:
 
-        with tempfile.TemporaryDirectory() as temp_dir:
+        quote = await asyncio.to_thread(get_live_price)
 
-            input_path = Path(temp_dir) / "original.pdf"
+        bid = quote["bid"]
+        ask = quote["ask"]
 
-            output_path = Path(temp_dir) / "kurdish.pdf"
+        if side == "BUY":
 
-            telegram_file = await context.bot.get_file(
-                document.file_id
-            )
+            entry = ask
+            target = entry + TARGET_DISTANCE
 
-            await telegram_file.download_to_drive(
-                custom_path=input_path
-            )
+        else:
 
-            await status.edit_text(
-                "🧠 AI دەستی بە وەرگێڕان کردووە.\n"
-                "تکایە چاوەڕێ بکە..."
-            )
+            entry = bid
+            target = entry - TARGET_DISTANCE
 
-            await asyncio.to_thread(
-                translate_pdf,
-                input_path,
-                output_path
-            )
+        started_at = datetime.now(
+            timezone.utc
+        ).isoformat()
 
-            if not output_path.exists():
-                raise ValueError("PDF output was not created.")
+        save_trade(
+            chat_id=chat_id,
+            side=side,
+            entry=entry,
+            target=target,
+            lowest=bid,
+            highest=ask,
+            source=quote["source"],
+            started_at=started_at
+        )
 
-            if output_path.stat().st_size == 0:
-                raise ValueError("PDF output is empty.")
+        if side == "BUY":
 
-            await status.edit_text(
-                "✅ وەرگێڕان تەواو بوو!\n"
-                "ئێستا PDF ـەکەت دەنێرم."
-            )
+            direction = "🟢 BUY / کڕین"
 
-            with open(output_path, "rb") as pdf_file:
+        else:
 
-                await message.reply_document(
-                    document=pdf_file,
-                    filename="Kurdish_Sorani_Translation.pdf",
-                    caption="❤️ PDF ـی وەرگێڕدراو بە کوردی سۆرانی"
-                )
-
-    except Exception:
-
-        logger.exception("PDF translation error")
+            direction = "🔴 SELL / فرۆشتن"
 
         await status.edit_text(
-            "❌ کێشەیەک لە وەرگێڕاندا ڕوویدا.\n"
-            "تکایە فایلەکە دووبارە تاقی بکەرەوە.\n"
-            "ئەگەر کێشەکە بەردەوام بوو، پەیوەندی بە بەڕێوەبەری بوتەکە بکە."
+            f"✅ {direction}\n\n"
+            f"Symbol: XAUUSD\n"
+            f"Entry: {fmt(entry)}\n"
+            f"Take Profit: {fmt(target)}\n"
+            f"Target: {TARGET_PIPS} pips\n"
+            f"Stop Loss: NONE\n\n"
+            f"Bid: {fmt(bid)}\n"
+            f"Ask: {fmt(ask)}\n\n"
+            f"📡 Source: {quote['source']}\n"
+            f"⏳ بەدواداچوون دەستی پێکرد.\n\n"
+            f"بۆ وەستاندن: /cancel"
+        )
+
+        tasks[chat_id] = asyncio.create_task(
+            monitor_trade(chat_id, update.get_bot())
+        )
+
+    except Exception as error:
+
+        logger.exception("Cannot start trade")
+
+        if str(error) == "MARKET_CLOSED":
+            msg = "بازاڕ داخراوە یان نرخی نوێ بەردەست نییە."
+        else:
+            msg = "نەتوانرا نرخی ڕاستەوخۆ وەربگیرێت."
+
+        await status.edit_text(
+            f"❌ {msg}\n"
+            "تکایە دواتر دووبارە هەوڵ بدە."
         )
 
 
-# =================================
-# UNKNOWN MESSAGE
-# =================================
+# =====================================
+# MONITOR TRADE
+# =====================================
 
-async def unknown_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def monitor_trade(chat_id, bot):
+
+    failures = 0
+    warned = False
+
+    try:
+
+        while True:
+
+            trade = get_trade(chat_id)
+
+            if not trade:
+                break
+
+            (
+                _,
+                side,
+                entry,
+                target,
+                lowest,
+                highest,
+                source,
+                started_at
+            ) = trade
+
+            try:
+
+                quote = await asyncio.to_thread(
+                    get_live_price
+                )
+
+                failures = 0
+                warned = False
+
+                bid = quote["bid"]
+                ask = quote["ask"]
+
+                lowest = min(lowest, bid)
+                highest = max(highest, ask)
+
+                save_trade(
+                    chat_id,
+                    side,
+                    entry,
+                    target,
+                    lowest,
+                    highest,
+                    quote["source"],
+                    started_at
+                )
+
+                # BUY: target reached when BID
+                # reaches target.
+
+                if side == "BUY" and bid >= target:
+
+                    adverse = pip_count(
+                        entry - lowest
+                    )
+
+                    delete_trade(chat_id)
+
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            "🎯 BUY TARGET HIT!\n\n"
+                            f"Entry: {fmt(entry)}\n"
+                            f"Target: {fmt(target)}\n"
+                            f"Current Bid: {fmt(bid)}\n\n"
+                            f"Lowest recorded price: {fmt(lowest)}\n"
+                            f"Maximum adverse move: {adverse} pips\n\n"
+                            "✅ بەدواداچوون تەواو بوو.\n"
+                            "⏳ چاوەڕێی Buying یان Selling ی نوێم."
+                        )
+                    )
+
+                    break
+
+                # SELL: target reached when ASK
+                # reaches target.
+
+                if side == "SELL" and ask <= target:
+
+                    adverse = pip_count(
+                        highest - entry
+                    )
+
+                    delete_trade(chat_id)
+
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            "🎯 SELL TARGET HIT!\n\n"
+                            f"Entry: {fmt(entry)}\n"
+                            f"Target: {fmt(target)}\n"
+                            f"Current Ask: {fmt(ask)}\n\n"
+                            f"Highest recorded price: {fmt(highest)}\n"
+                            f"Maximum adverse move: {adverse} pips\n\n"
+                            "✅ بەدواداچوون تەواو بوو.\n"
+                            "⏳ چاوەڕێی Buying یان Selling ی نوێم."
+                        )
+                    )
+
+                    break
+
+            except Exception as error:
+
+                failures += 1
+
+                logger.warning(
+                    "Price fetch failed: %s",
+                    error
+                )
+
+                if not warned:
+
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            "⚠️ نرخی نوێ بەردەست نییە.\n"
+                            "بەدواداچوون هێشتا چالاکە، "
+                            "بەڵام تا نرخی پشتڕاستکراو نەگات "
+                            "ناتوانم تارگێت پشتڕاست بکەمەوە."
+                        )
+                    )
+
+                    warned = True
+
+            await asyncio.sleep(POLL_SECONDS)
+
+    except asyncio.CancelledError:
+
+        raise
+
+    finally:
+
+        tasks.pop(chat_id, None)
+
+
+# =====================================
+# TELEGRAM COMMANDS
+# =====================================
+
+async def start(update, context):
 
     await update.message.reply_text(
-        "تکایە فایلێکی PDF بنێرە بۆ وەرگێڕان. ❤️"
+        "👋 بەخێربێیت بۆ XAUUSD Trading Tracker\n\n"
+        "🟢 Buying = کڕین\n"
+        "🔴 Selling = فرۆشتن\n\n"
+        "Target: 100 pips\n"
+        "10 pips = $1\n"
+        "Stop Loss: NONE\n\n"
+        "فەرمانەکان:\n"
+        "/status - دۆخی ترید\n"
+        "/cancel - وەستاندنی بەدواداچوون\n\n"
+        "⚠️ ئەم بۆتە هیچ ئۆردەرێک ناکات."
     )
 
 
-# =================================
+async def status(update, context):
+
+    chat_id = update.effective_chat.id
+
+    trade = get_trade(chat_id)
+
+    if not trade:
+
+        await update.message.reply_text(
+            "⏳ هیچ تریدێکی چالاک نییە.\n"
+            "Buying یان Selling بنووسە."
+        )
+
+        return
+
+    (
+        _,
+        side,
+        entry,
+        target,
+        lowest,
+        highest,
+        source,
+        started_at
+    ) = trade
+
+    if side == "BUY":
+
+        adverse = pip_count(entry - lowest)
+
+    else:
+
+        adverse = pip_count(highest - entry)
+
+    await update.message.reply_text(
+        f"📊 XAUUSD STATUS\n\n"
+        f"Side: {side}\n"
+        f"Entry: {fmt(entry)}\n"
+        f"Target: {fmt(target)}\n"
+        f"Target pips: {TARGET_PIPS}\n"
+        f"Stop Loss: NONE\n\n"
+        f"Lowest recorded: {fmt(lowest)}\n"
+        f"Highest recorded: {fmt(highest)}\n"
+        f"Maximum adverse move: {adverse} pips\n\n"
+        f"Source: {source}\n"
+        f"Started: {started_at}\n"
+        f"Tracking: {'ACTIVE' if chat_id in tasks else 'WAITING'}"
+    )
+
+
+async def cancel(update, context):
+
+    chat_id = update.effective_chat.id
+
+    if not get_trade(chat_id):
+
+        await update.message.reply_text(
+            "هیچ تریدێکی چالاکت نییە."
+        )
+
+        return
+
+    task = tasks.get(chat_id)
+
+    if task:
+        task.cancel()
+
+    delete_trade(chat_id)
+
+    await update.message.reply_text(
+        "🛑 بەدواداچوون وەستا.\n\n"
+        "هیچ ئۆردەرێک نەکراوەتەوە.\n"
+        "⏳ چاوەڕێی فەرمانی نوێم:\n"
+        "Buying یان Selling"
+    )
+
+
+# =====================================
+# TEXT COMMANDS
+# =====================================
+
+async def handle_text(update, context):
+
+    text = update.message.text.strip().lower()
+
+    if text == "buying":
+
+        await start_trade(update, "BUY")
+
+    elif text == "selling":
+
+        await start_trade(update, "SELL")
+
+    else:
+
+        await update.message.reply_text(
+            "فەرمانی دروست بنووسە:\n\n"
+            "Buying\n"
+            "Selling\n\n"
+            "یان /status و /cancel"
+        )
+
+
+# =====================================
+# RESTORE AFTER RESTART
+# =====================================
+
+async def post_init(app):
+
+    init_db()
+
+    for trade in get_all_trades():
+
+        chat_id = trade[0]
+
+        if chat_id not in tasks:
+
+            tasks[chat_id] = asyncio.create_task(
+                monitor_trade(chat_id, app.bot)
+            )
+
+    logger.info("Trading tracker started.")
+
+
+# =====================================
 # MAIN
-# =================================
+# =====================================
 
 def main():
 
     app = (
         ApplicationBuilder()
-        .token(TELEGRAM_TOKEN)
+        .token(TOKEN)
+        .post_init(post_init)
         .build()
     )
 
@@ -475,24 +575,19 @@ def main():
     )
 
     app.add_handler(
-        CommandHandler("help", help_command)
+        CommandHandler("status", status)
     )
 
     app.add_handler(
-        MessageHandler(
-            filters.Document.ALL,
-            handle_pdf
-        )
+        CommandHandler("cancel", cancel)
     )
 
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND,
-            unknown_message
+            handle_text
         )
     )
-
-    logger.info("Kurdish PDF Translator is running!")
 
     app.run_polling()
 
